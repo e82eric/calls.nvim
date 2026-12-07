@@ -21,7 +21,12 @@
 --                back, <CR> goes to the cursor's place, and q closes
 --   q, <Esc>     close
 -- A caller is shown where it calls the function it is under; a function
--- called, where it is. Needs a server that answers
+-- called, where it is. Among a function's callers are the interface and
+-- base members it implements or overrides, marked as such, with their own
+-- callers under them: a call through an interface is a call of the
+-- interface's member, which a server does not count as a call of what
+-- implements it. They are found only with a server that has the type
+-- hierarchy and document symbols as well. Needs a server that answers
 -- textDocument/prepareCallHierarchy.
 local M = {}
 
@@ -123,6 +128,238 @@ local function ask(s, node, done)
   if not sent then
     done(nil, 'its language server has gone')
   end
+end
+
+-- The members a function stands for ----------------------------------------
+--
+-- A call made through an interface, or a base class, is a call of the
+-- member declared there, and a server does not count it among the calls of
+-- a function that implements or overrides that member. So the callers of a
+-- function are looked for under those members too. No request names them:
+-- they are found from the types above the function's own (the type
+-- hierarchy), where a member of its name, that the server says it
+-- implements, is one.
+
+-- Ask a node's server something else: done(result), or done(nil) if it has
+-- no answer.
+local function request(s, id, method, params, done)
+  local client = vim.lsp.get_client_by_id(id)
+  if not client or not client:supports_method(method) then
+    done(nil)
+    return
+  end
+  local buf = api.nvim_buf_is_valid(s.buf) and s.buf or 0
+  local sent = client:request(method, params, function(err, result)
+    done(not err and type(result) == 'table' and result or nil)
+  end, buf)
+  if not sent then
+    done(nil)
+  end
+end
+
+-- fn(one, next) for each of a list, all at once, and then done().
+local function each(list, fn, done)
+  local left = #list
+  if left == 0 then
+    done()
+    return
+  end
+  for _, one in ipairs(list) do
+    fn(one, function()
+      left = left - 1
+      if left == 0 then
+        done()
+      end
+    end)
+  end
+end
+
+local function same_file(a, b)
+  a, b = vim.fs.normalize(vim.uri_to_fname(a)), vim.fs.normalize(vim.uri_to_fname(b))
+  if vim.fn.has('win32') == 1 then
+    a, b = a:lower(), b:lower()
+  end
+  return a == b
+end
+
+local function before(a, b)
+  return a.line < b.line or (a.line == b.line and a.character < b.character)
+end
+
+local function holds(range, position)
+  return not before(position, range.start) and not before(range['end'], position)
+end
+
+-- The text of a range of one line of a file: a name.
+local function text_at(s, uri, range, encoding)
+  if not range or range.start.line ~= range['end'].line then
+    return nil
+  end
+  local key = 'lines ' .. uri
+  if not s.known[key] then
+    local path = vim.uri_to_fname(uri)
+    local loaded = vim.fn.bufexists(path) == 1 and vim.fn.bufnr(path) or -1
+    local read, lines = true, nil
+    if loaded > 0 and api.nvim_buf_is_loaded(loaded) then
+      lines = api.nvim_buf_get_lines(loaded, 0, -1, false)
+    else
+      read, lines = pcall(vim.fn.readfile, path)
+    end
+    s.known[key] = read and lines or {}
+  end
+  local line = s.known[key][range.start.line + 1]
+  if not line then
+    return nil
+  end
+  local found, from = pcall(vim.str_byteindex, line, encoding, range.start.character, false)
+  local ended, to = pcall(vim.str_byteindex, line, encoding, range['end'].character, false)
+  return found and ended and line:sub(from + 1, to) or nil
+end
+
+-- A file's symbols, as a tree: done(nil) if the server gives a flat list.
+local function symbols(s, id, uri, done)
+  local key = 'symbols ' .. id .. ' ' .. uri
+  if s.known[key] ~= nil then
+    done(s.known[key] or nil)
+    return
+  end
+  request(s, id, 'textDocument/documentSymbol', { textDocument = { uri = uri } }, function(result)
+    s.known[key] = result and result[1] and result[1].selectionRange and result or false
+    done(s.known[key] or nil)
+  end)
+end
+
+local type_kinds = { [5] = true, [11] = true, [23] = true } -- class, interface, struct
+local member_kinds = { [6] = true, [7] = true, [12] = true, [24] = true } -- method, property, function, event
+
+-- The innermost type a position of a file is in.
+local function type_at(list, position)
+  for _, symbol in ipairs(list or {}) do
+    if symbol.range and holds(symbol.range, position) then
+      return type_at(symbol.children, position) or (type_kinds[symbol.kind] and symbol or nil)
+    end
+  end
+end
+
+-- All the types above the one named at a place: done(list).
+local function supertypes(s, id, uri, position, done)
+  local key = string.format('supertypes %s %s:%d:%d', id, uri, position.line, position.character)
+  if s.known[key] then
+    done(s.known[key])
+    return
+  end
+  local found, seen = {}, {}
+  local function climb(type_item, next)
+    request(s, id, 'typeHierarchy/supertypes', { item = type_item }, function(list)
+      local fresh = {}
+      for _, above_it in ipairs(list or {}) do
+        local at = key_of(above_it)
+        if not seen[at] then
+          seen[at] = true
+          found[#found + 1] = above_it
+          fresh[#fresh + 1] = above_it
+        end
+      end
+      each(fresh, climb, next)
+    end)
+  end
+  request(s, id, 'textDocument/prepareTypeHierarchy', { textDocument = { uri = uri }, position = position }, function(types)
+    each(types or {}, climb, function()
+      s.known[key] = found
+      done(found)
+    end)
+  end)
+end
+
+-- Whether the member at a place is implemented, or overridden, by a
+-- function. A server that cannot say is taken at the name's word.
+local function implemented_by(s, id, place, item, done)
+  local client = vim.lsp.get_client_by_id(id)
+  if not client or not client:supports_method('textDocument/implementation') then
+    done(true)
+    return
+  end
+  request(s, id, 'textDocument/implementation', place, function(locations)
+    if locations and locations.uri then
+      locations = { locations }
+    end
+    for _, location in ipairs(locations or {}) do
+      local uri = location.uri or location.targetUri
+      local range = location.range or location.targetSelectionRange
+      if uri and range and same_file(uri, item.uri) and holds(item.range or item.selectionRange, range.start) then
+        done(true)
+        return
+      end
+    end
+    done(false)
+  end)
+end
+
+-- The members a node's function implements or overrides, each as
+-- { item = its call hierarchy item, interface = whether of an interface }:
+-- done(list), which is empty where there are none, or no way to tell.
+local function bases(s, node, done)
+  local id, item = node.client, node.item
+  local key = 'bases ' .. id .. ' ' .. key_of(item)
+  if s.known[key] then
+    done(s.known[key])
+    return
+  end
+  local found = {}
+  local function finish()
+    table.sort(found, function(a, b)
+      return a.item.name < b.item.name
+    end)
+    s.known[key] = found
+    done(found)
+  end
+  local client = vim.lsp.get_client_by_id(id)
+  local named = item.selectionRange or item.range
+  local name = client and client:supports_method('textDocument/prepareTypeHierarchy')
+    and text_at(s, item.uri, named, client.offset_encoding)
+  if not name or name == '' then
+    finish()
+    return
+  end
+  symbols(s, id, item.uri, function(list)
+    local own = type_at(list, named.start)
+    if not own then
+      finish()
+      return
+    end
+    supertypes(s, id, item.uri, own.selectionRange.start, function(types)
+      each(types, function(type_item, next)
+        symbols(s, id, type_item.uri, function(theirs)
+          local owner = type_at(theirs, (type_item.selectionRange or type_item.range).start)
+          local members = {}
+          for _, member in ipairs(owner and owner.children or {}) do
+            if member_kinds[member.kind] and member.selectionRange
+              and (text_at(s, type_item.uri, member.selectionRange, client.offset_encoding) == name
+                or member.name:match('^[%w_]+') == name) then
+              members[#members + 1] = member
+            end
+          end
+          each(members, function(member, next_member)
+            local place = { textDocument = { uri = type_item.uri }, position = member.selectionRange.start }
+            implemented_by(s, id, place, item, function(is)
+              if not is then
+                next_member()
+                return
+              end
+              request(s, id, 'textDocument/prepareCallHierarchy', place, function(items)
+                for _, base in ipairs(items or {}) do
+                  if key_of(base) ~= key_of(item) then
+                    found[#found + 1] = { item = base, interface = type_item.kind == 11 }
+                  end
+                end
+                next_member()
+              end)
+            end)
+          end, next)
+        end)
+      end, finish)
+    end)
+  end)
 end
 
 local function node_at_cursor(s)
@@ -271,6 +508,11 @@ local function render(s)
     local tail = '  ' .. where(node)
     if node.again then
       tail = tail .. '  (recursive)'
+    elseif node.base then
+      tail = tail .. '  (' .. node.base .. ')'
+    end
+    if node.again then
+      -- Nothing more is said of it.
     elseif node.failed then
       tail = tail .. '  ' .. one_line(node.failed)
     end
@@ -364,30 +606,53 @@ local function expand(s, node, more, unasked)
   node.loading = true
   redraw(s)
   ask(s, node, function(calls, why)
-    node.loading = false
     -- Turned the other way round since: the answer is to another question.
     if s.direction ~= direction then
+      node.loading = false
       return
     end
     if not calls then
+      node.loading = false
       node.failed = why
-    else
-      node.failed = nil
-      node.children = {}
-      for _, call in ipairs(calls) do
-        local item = call[ways[direction].item]
-        if item then
-          -- A caller, at where it calls; what is called, at where it is.
-          local at = direction == 'incoming' and call.fromRanges and call.fromRanges[1] or nil
-          local child = node_of(node.client, item, item.uri, at, node)
-          child.again = above(node, item)
-          node.children[#node.children + 1] = child
-        end
+      redraw(s)
+      return
+    end
+    local children = {}
+    for _, call in ipairs(calls) do
+      local item = call[ways[direction].item]
+      if item then
+        -- A caller, at where it calls; what is called, at where it is.
+        local at = direction == 'incoming' and call.fromRanges and call.fromRanges[1] or nil
+        local child = node_of(node.client, item, item.uri, at, node)
+        child.again = above(node, item)
+        children[#children + 1] = child
       end
+    end
+    local function show()
+      node.loading = false
+      if s.direction ~= direction then
+        return
+      end
+      node.failed = nil
+      node.children = children
       node.expanded = true
       under()
+      redraw(s)
     end
-    redraw(s)
+    if direction ~= 'incoming' then
+      show()
+      return
+    end
+    -- And the members it implements or overrides, whose callers call it.
+    bases(s, node, function(members)
+      for _, base in ipairs(members) do
+        local child = node_of(node.client, base.item, base.item.uri, nil, node)
+        child.base = base.interface and 'interface member' or 'base member'
+        child.again = above(node, base.item)
+        children[#children + 1] = child
+      end
+      show()
+    end)
   end)
 end
 
