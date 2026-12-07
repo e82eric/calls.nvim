@@ -1,0 +1,44 @@
+# calls.nvim
+
+A function's LSP call hierarchy in two floating windows, one over the other:
+the tree above, and below it the source round the row the cursor is on.
+
+Needs Neovim 0.11+ and a language server that answers
+`textDocument/prepareCallHierarchy`. No dependencies.
+
+## Setup
+
+Put the directory on the runtimepath, then map what you want:
+
+```lua
+vim.opt.rtp:prepend('C:/src/calls.nvim')
+
+local calls = require('calls')
+vim.keymap.set('n', '<leader>ci', calls.incoming) -- who calls it
+vim.keymap.set('n', '<leader>co', calls.outgoing) -- what it calls
+vim.keymap.set('n', '<leader>cr', calls.resume)   -- the last one, as it was left
+```
+
+## In the tree
+
+| Key              | Does                                             |
+| ---------------- | ------------------------------------------------ |
+| `l`, `<Tab>`     | open the function (`<Tab>` closes one that is open) |
+| `L`              | open it and all those under it                   |
+| `h`              | close it, or go to the one it is under           |
+| `<CR>`           | go to the row's place, and close                 |
+| `s`              | the other way round: callers, or callees         |
+| `<C-d>`, `<C-u>` | scroll the source                                |
+| `q`, `<Esc>`     | close                                            |
+
+A caller is shown where it calls the function it is under; a function called,
+where it is. What is under a function outside the current directory is asked
+about only when it is opened.
+
+## Options
+
+```lua
+local calls = require('calls')
+calls.depth = math.huge    -- levels shown at first, and under a function opened with L
+calls.max_requests = 500   -- functions the server is asked about at most for them
+```
