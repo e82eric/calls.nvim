@@ -40,6 +40,10 @@ A caller is shown where it calls the function it is under; a function called,
 where it is. What is under a function outside the current directory is asked
 about only when it is opened.
 
+The row's line stays highlighted in the source wherever it is scrolled to, with
+`CallsLine` (linked to `Visual`) and its number with `CallsLineNr` (linked to
+`CursorLineNr`); the call itself is marked with `Search`.
+
 ## Options
 
 ```lua

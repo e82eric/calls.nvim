@@ -35,6 +35,11 @@ M.max_requests = 500
 local api = vim.api
 local ns = api.nvim_create_namespace('calls')
 
+-- The line of the tree's row in the source, and its number. Set either to
+-- something else to have it look otherwise.
+api.nvim_set_hl(0, 'CallsLine', { default = true, link = 'Visual' })
+api.nvim_set_hl(0, 'CallsLineNr', { default = true, link = 'CursorLineNr' })
+
 -- The two ways the hierarchy is read. `item` is where a server's answer
 -- names the other function.
 local ways = {
@@ -230,8 +235,10 @@ local function preview(s)
   api.nvim_win_call(s.preview_win, function()
     vim.cmd('normal! zz')
   end)
-  -- The call itself, or the function's name.
+  -- The row's line, to be seen wherever the source is scrolled or the cursor
+  -- moved to, and in it the call itself, or the function's name.
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  pcall(api.nvim_buf_set_extmark, buf, ns, line, 0, { line_hl_group = 'CallsLine', number_hl_group = 'CallsLineNr' })
   local client = vim.lsp.get_client_by_id(node.client)
   local encoding = client and client.offset_encoding or 'utf-16'
   local finish = node.range['end']
