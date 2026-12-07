@@ -17,6 +17,8 @@
 --   <CR>         go to the row's place, and close
 --   s            the other way round: callers, or callees
 --   <C-d>, <C-u> scroll the source
+--   <C-w>        go into the source, to move about in it; there <C-w> comes
+--                back, <CR> goes to the cursor's place, and q closes
 --   q, <Esc>     close
 -- A caller is shown where it calls the function it is under; a function
 -- called, where it is. Needs a server that answers
@@ -45,6 +47,7 @@ local MAX_COLOURED = 1024 * 1024
 
 local state -- the hierarchy shown
 local last -- the one last shown, for M.resume
+local source_keys -- the keys of a buffer shown in the source window
 
 local function key_of(item)
   local at = (item.selectionRange or item.range).start
@@ -168,6 +171,7 @@ local function source(s, path)
       end
     end
   end
+  source_keys(s, buf, path)
   s.sources[path] = buf
   return buf
 end
@@ -176,6 +180,7 @@ end
 local function blank(s, said)
   if not (s.blank and api.nvim_buf_is_valid(s.blank)) then
     s.blank = api.nvim_create_buf(false, true)
+    source_keys(s, s.blank)
   end
   vim.bo[s.blank].modifiable = true
   api.nvim_buf_set_lines(s.blank, 0, -1, false, { said })
@@ -416,7 +421,8 @@ local function titles(s)
   local name = s.roots[1] and s.roots[1].item.name or s.word or ''
   return {
     title = string.format(' %s %s ', way.title, name), title_pos = 'center',
-    footer = string.format(' l open  L open all under  h close  s %s  <CR> go  q quit ', way.others), footer_pos = 'center',
+    footer = string.format(' l open  L open all under  h close  s %s  <C-w> source  <CR> go  q quit ', way.others),
+    footer_pos = 'center',
   }
 end
 
@@ -430,7 +436,8 @@ local function close()
     last = s
   end
   pcall(api.nvim_del_augroup_by_id, s.group)
-  local ours = api.nvim_get_current_win() == s.tree_win
+  local current = api.nvim_get_current_win()
+  local ours = current == s.tree_win or current == s.preview_win
   if api.nvim_win_is_valid(s.tree_win) then
     s.cursor = api.nvim_win_get_cursor(s.tree_win)[1]
   end
@@ -465,6 +472,31 @@ local function go(s)
     client and client.offset_encoding or 'utf-16', { focus = true })
 end
 
+-- In the source window: back to the tree, close, and, where a file is
+-- shown, go to the place the cursor is at in it.
+function source_keys(s, buf, path)
+  local function key(keys, what)
+    for _, lhs in ipairs(type(keys) == 'table' and keys or { keys }) do
+      vim.keymap.set('n', lhs, what, { buffer = buf, nowait = true, silent = true })
+    end
+  end
+  key('<C-w>', function()
+    if api.nvim_win_is_valid(s.tree_win) then
+      api.nvim_set_current_win(s.tree_win)
+    end
+  end)
+  key({ 'q', '<Esc>' }, close)
+  if path then
+    key('<CR>', function()
+      local at = api.nvim_win_get_cursor(0)
+      local place = { line = at[1] - 1, character = at[2] }
+      close()
+      vim.lsp.util.show_document({ uri = vim.uri_from_fname(path), range = { start = place, ['end'] = place } },
+        'utf-8', { focus = true })
+    end)
+  end
+end
+
 -- The other way round, from the same function.
 local function turn(s)
   s.direction = ways[s.direction].other
@@ -496,7 +528,9 @@ local function open(s)
   local above_it, below = layout()
   local dressed = { style = 'minimal', border = 'rounded' }
   s.preview_win = api.nvim_open_win(blank(s, ''), false,
-    vim.tbl_extend('force', below, dressed, { focusable = false, title = ' ', title_pos = 'center' }))
+    vim.tbl_extend('force', below, dressed, {
+      title = ' ', title_pos = 'center', footer = ' <C-w> tree  <CR> go here  q quit ', footer_pos = 'center',
+    }))
   s.tree_win = api.nvim_open_win(s.tree_buf, true, vim.tbl_extend('force', above_it, dressed, titles(s)))
   vim.wo[s.tree_win].cursorline = true
   vim.wo[s.tree_win].wrap = false
@@ -551,6 +585,11 @@ local function open(s)
   key('<C-u>', function()
     scroll(s, '<C-u>')
   end)
+  key('<C-w>', function()
+    if api.nvim_win_is_valid(s.preview_win) then
+      api.nvim_set_current_win(s.preview_win)
+    end
+  end)
   key({ 'q', '<Esc>' }, close)
 
   s.group = api.nvim_create_augroup('calls', { clear = true })
@@ -560,12 +599,13 @@ local function open(s)
       preview(s)
     end,
   })
-  -- It is over the code, so it goes when it is left.
+  -- It is over the code, so it goes when both its windows are left.
   api.nvim_create_autocmd('WinLeave', {
-    group = s.group, buffer = s.tree_buf,
+    group = s.group,
     callback = function()
       vim.schedule(function()
-        if state == s and api.nvim_get_current_win() ~= s.tree_win then
+        local current = api.nvim_get_current_win()
+        if state == s and current ~= s.tree_win and current ~= s.preview_win then
           close()
         end
       end)

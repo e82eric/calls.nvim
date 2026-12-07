@@ -29,7 +29,12 @@ vim.keymap.set('n', '<leader>cr', calls.resume)   -- the last one, as it was lef
 | `<CR>`           | go to the row's place, and close                 |
 | `s`              | the other way round: callers, or callees         |
 | `<C-d>`, `<C-u>` | scroll the source                                |
+| `<C-w>`          | go into the source window                        |
 | `q`, `<Esc>`     | close                                            |
+
+In the source window everything moves as in any buffer; `<C-w>` goes back to
+the tree, `<CR>` goes to the cursor's place in the file and closes, and `q` or
+`<Esc>` closes.
 
 A caller is shown where it calls the function it is under; a function called,
 where it is. What is under a function outside the current directory is asked
