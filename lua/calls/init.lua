@@ -6,8 +6,9 @@
 --   vim.keymap.set('n', '<leader>co', calls.outgoing)  -- what it calls
 --   vim.keymap.set('n', '<leader>cr', calls.resume)    -- the last one, as it was left
 --
--- It opens at once, saying it is loading until the server answers, and then
--- shows the whole tree, filled in as the rest of its answers come, but for
+-- It opens at once, saying it is loading until the server answers (or, if
+-- there is no function under the cursor to ask about, that there is none),
+-- and then shows the whole tree, filled in as the rest of its answers come, but for
 -- what is under a function outside the current directory, which is asked
 -- about only when it is opened. In the tree:
 --   l, <Tab>     open the function (<Tab> closes one that is open)
@@ -273,9 +274,10 @@ local function render(s)
   for _, root in ipairs(s.roots) do
     add(root)
   end
-  -- The server has not yet said what the function is.
+  -- The server has not yet said what the function is, or has said that
+  -- there is none.
   if #s.roots == 0 then
-    lines[1] = 'Loading...'
+    lines[1] = s.failed or 'Loading...'
   end
   s.rows = rows
   vim.bo[s.tree_buf].modifiable = true
@@ -294,7 +296,7 @@ local function render(s)
   end
   api.nvim_buf_clear_namespace(s.tree_buf, ns, 0, -1)
   if #s.roots == 0 then
-    api.nvim_buf_set_extmark(s.tree_buf, ns, 0, 0, { end_col = #lines[1], hl_group = 'Comment' })
+    api.nvim_buf_set_extmark(s.tree_buf, ns, 0, 0, { end_col = #lines[1], hl_group = s.failed and 'WarningMsg' or 'Comment' })
   end
   for row, mark in ipairs(marks) do
     api.nvim_buf_set_extmark(s.tree_buf, ns, row - 1, 0, { end_col = mark[1], hl_group = 'NonText' })
@@ -628,13 +630,12 @@ local function start(direction)
         end
       end
     end
+    -- Nothing to show: said in the window, which stays until it is closed.
     if #roots == 0 then
-      close()
-      if said then
-        vim.notify(prepare .. ': ' .. said, vim.log.levels.WARN)
-      else
-        vim.notify('No function here to find the calls of')
-      end
+      s.failed = said and one_line(prepare .. ': ' .. said)
+        or string.format('No call hierarchy for %s: the language server found no function here',
+          s.word ~= '' and s.word or 'this')
+      render(s)
       return
     end
     s.roots = roots
